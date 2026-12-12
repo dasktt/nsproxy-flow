@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13:
+ * track datagram sockets and UDP drop counters.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -44,6 +46,9 @@ struct skinfo {
     const char *proto;
     const char *addr;
     uint16_t port;
+    struct udp_rx_stats *udp; /* NULL for stream sockets */
+    /* Last cumulative SO_RXQ_OVFL value on this socket. */
+    uint32_t rxq_drop_mark;
 };
 
 /* Create socket fd and connect to addr:port, with log prints

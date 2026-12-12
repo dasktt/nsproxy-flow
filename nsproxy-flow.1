@@ -1,36 +1,40 @@
-.TH NSPROXY 1 "July 2026" "nsproxy" "User Commands"
+.\" Modified by the nsproxy-flow project on 2026-12-13 for the fork's CLI and UDP behavior.
+.TH NSPROXY-FLOW 1 "December 2026" "nsproxy-flow" "User Commands"
 .SH NAME
-nsproxy \- network namespace proxy
+nsproxy\-flow \- network namespace proxy
 .SH SYNOPSIS
-\fBnsproxy\fR [\fIOPTIONS...\fR] \fI<COMMAND>\fR [\fIARGS...\fR]
+\fBnsproxy\-flow\fR [\fIOPTIONS...\fR] \fI<COMMAND>\fR [\fIARGS...\fR]
 .SH DESCRIPTION
-Run \fICOMMAND\fR with \fIARGS\fR in a network namespace and redirects its
+Run \fICOMMAND\fR with \fIARGS\fR in a network namespace and redirect its
 connections to the SOCKS5/HTTP proxy specified in \fIOPTIONS\fR.
 .PP
-\fBnsproxy\fR first creates a new network namespace. Inside the namespace, it
+\fBnsproxy\-flow\fR first creates a new network namespace. Inside the namespace, it
 brings up the loopback interface, creates a \fBTUN\fR device, and routes all
 traffic through it. Then \fICOMMAND\fR is executed.
 .PP
-\fBnsproxy\fR itself keeps running outside the namespace. It handles packets
+\fBnsproxy\-flow\fR itself keeps running outside the namespace. It handles packets
 from the \fBTUN\fR device with a user-mode TCP/IP stack (\fBlwIP\fR), and
 forwards the traffic to the proxy server. When \fICOMMAND\fR and all its child
-processes have exited, \fBnsproxy\fR exits with the exit status of \fICOMMAND\fR.
+processes have exited, \fBnsproxy\-flow\fR exits with the exit status of \fICOMMAND\fR.
 .PP
 By default, DNS queries are redirected through the proxy server to the
 nameserver set by \fB\-d\fR. To make this work, \fI/etc/resolv.conf\fR and
 \fI/etc/nsswitch.conf\fR are replaced inside the namespace. The original files
 are never changed. Use "\fB\-d off\fR" to disable this.
 .PP
-Root privileges are not required, an unprivileged user namespace is used by
-default.
+Root privileges are not required. An unprivileged user namespace is used by default.
+.PP
+Each proxied UDP flow uses a separate SOCKS5 UDP association and TCP
+control connection. During setup or socket backpressure, up to 256
+datagrams wait in order per flow. Further arrivals are dropped.
 .SH EXAMPLES
 Run curl with SOCKS proxy:
 .IP
-\fBnsproxy \-s 192.168.1.100 \-p 1080 curl http://example.com\fR
+\fBnsproxy\-flow \-s 127.0.0.1 \-p 1080 curl http://example.com\fR
 .PP
 Run curl with HTTP proxy:
 .IP
-\fBnsproxy \-H \-s 192.168.1.100 \-p 8080 curl http://example.com\fR
+\fBnsproxy\-flow \-H \-s 127.0.0.1 \-p 8080 curl http://example.com\fR
 .SH OPTIONS
 .TP
 .B \-H
@@ -57,7 +61,7 @@ Redirect DNS requests to the specified TCP nameserver.
 Redirect DNS requests to the specified UDP nameserver.
 .RE
 .IP
-Default is "tcp://1.1.1.1". IPv6 addresses must be enclosed in brackets (e.g., 
+Default is "tcp://1.1.1.1". IPv6 addresses must be enclosed in brackets (e.g.,
 \fBtcp://[::1]:53\fR).
 .TP
 .BI \-a " user:pass"
@@ -71,8 +75,9 @@ Map UID/GID to 0 (root) in the namespace, run \fICOMMAND\fR as fake root. Thus,
 capabilities related to TUN can be preserved. Default is disabled.
 .TP
 .B \-v
-Verbose mode. Use "\-vv" or "\-vvv" for more verbose. All logs are written to
-\fBstderr\fR.
+Log connection events and final UDP counters to \fBstderr\fR.
+Use \fB\-vv\fR for periodic counters and per-packet logs, or
+\fB\-vvv\fR for debug output.
 .TP
 .B \-q
 Be quiet. Suppress output.
@@ -87,14 +92,14 @@ Exit status of \fICOMMAND\fR, or \fB128\fR+\fIN\fR if \fICOMMAND\fR was killed
 by signal \fIN\fR. If \fICOMMAND\fR is a multi-process program, the parent's
 exit status is returned.
 .PP
-Exit status \fB1\fR if \fBnsproxy\fR itself fails.
+Exit status \fB1\fR if \fBnsproxy\-flow\fR itself fails.
 .SH FILES
-\fBnsproxy\fR has no configuration file.
+\fBnsproxy\-flow\fR has no configuration file.
 .SH LIMITATIONS
 .IP \(bu 2
 All UIDs and GIDs except the current user's are mapped to the overflow UID/GID.
 This means programs like \fBsudo\fR or \fBsu\fR will not work. Running
-\fBnsproxy\fR as root avoids this.
+\fBnsproxy\-flow\fR as root avoids this.
 .IP \(bu 2
 It's unable to establish a connection from the outside to the inside. This means
 programs listening on a port like \fBapache\fR or \fBnginx\fR will not work.

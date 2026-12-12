@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13:
+ * count SOCKS5 UDP datagrams discarded while parsing relay replies.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -717,37 +719,27 @@ static ssize_t socks_recv(struct proxy *proxy, char *data, size_t size)
     else if (self->phase != PHASE_FORWARDING)
         return -EINPROGRESS; /* handshake is not finished */
 
-    /* for-loop will retry if bad UDP packet has been received,
-       I think goto is more readable, but there's always some who don't like it */
+    if (self->type != UDP_FORWARD)
+        return skutils_recv(&self->info, self->sfd, data, size);
+
     for (;;) {
+        struct socks5hdr hdr;
+        struct socks5addr addr;
+        ssize_t hlen, alen;
         ssize_t nread = skutils_recv(&self->info, self->sfd, data, size);
         if (nread < 0)
             return nread;
 
-        /* is udp, parse and remove header */
-        if (self->type == UDP_FORWARD) {
-            struct socks5hdr hdr;
-            struct socks5addr ad;
-            ssize_t ret, offs = 0;
-
-            if ((ret = socks5_hdr_get(&hdr, data + offs, nread - offs)) < 0)
-                continue; /* bad header, retry */
-            offs += ret;
-
-            if ((ret = socks5_addr_get(&ad, data + offs, nread - offs)) < 0)
-                continue; /* bad address, retry */
-            offs += ret;
-
-            /* RFC1928: an implementation that does not support fragmentation
-               MUST drop any datagram whose FRAG field is other than X'00' */
-            if (hdr.frag != 0)
-                continue; /* frag packet, retry */
-
-            /* good, remove header for user */
-            memmove(data, data + offs, nread - offs);
-            nread -= offs;
+        /* RFC 1928: discard fragments when reassembly is unsupported. */
+        hlen = socks5_hdr_get(&hdr, data, nread);
+        if (hlen < 0 || hdr.frag != 0
+            || (alen = socks5_addr_get(&addr, data + hlen, nread - hlen)) < 0) {
+            self->info.udp->malformed++;
+            continue;
         }
 
+        nread -= hlen + alen;
+        memmove(data, data + hlen + alen, nread);
         return nread;
     }
 }
@@ -875,7 +867,7 @@ struct proxy *socks_assoc_create(struct loopctx *loop, userev_fn_t *userev,
    this connection is proxied via socks server */
 struct proxy *socks_udp_create(struct loopctx *loop, userev_fn_t *userev,
                                void *userp, const char *ip, uint16_t port,
-                               struct proxy *assoc)
+                               struct proxy *assoc, struct udp_rx_stats *stats)
 {
     struct proxy_socks *self;
     struct proxy_socks *as = container_of(assoc, struct proxy_socks, ops);
@@ -884,6 +876,7 @@ struct proxy *socks_udp_create(struct loopctx *loop, userev_fn_t *userev,
         return NULL;
 
     self = socks_create_impl(loop, userev, userp, UDP_FORWARD, ip, port, as);
-
+    if (self)
+        self->info.udp = stats;
     return self ? &self->ops : NULL;
 }

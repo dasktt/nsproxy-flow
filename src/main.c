@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-13:
+ * use the fork's command name in help, version and diagnostics.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -41,7 +43,7 @@ int nsproxy_verbose_level__ = 0;
 struct nspconf *nsproxy_current_nspconf__ = NULL;
 
 const char nsproxy_help_message__[] =
-    "Usage: nsproxy [OPTIONS...] <COMMAND> [ARGS...]\n"
+    "Usage: nsproxy-flow [OPTIONS...] <COMMAND> [ARGS...]\n"
     "\n"
     "Run COMMAND in a namespace and redirect its connections to a proxy.\n"
     "\n"
@@ -55,10 +57,10 @@ const char nsproxy_help_message__[] =
     "  -v               Increase verbosity\n"
     "  -q               Be quiet\n"
     "\n"
-    "For more details, see nsproxy(1).\n";
+    "For more details, see nsproxy-flow(1).\n";
 
 const char nsproxy_version_message__[] =
-    "nsproxy v" STRINGIFY(NSPROXY_VERSION) "\n\n"
+    "nsproxy-flow v" STRINGIFY(NSPROXY_VERSION) "\n\n"
     "Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>\n"
     "This is free software: you are free to change and redistribute it under GPLv2+.\n"
     "There is ABSOLUTELY NO WARRANTY, to the extent permitted by applicable law.\n";
@@ -174,7 +176,7 @@ static int bringup_tun(void)
     if ((tunfd = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC)) == -1) {
         if (errno == ENOENT) {
             fprintf(stderr,
-                    "nsproxy: open \"/dev/net/tun\" failed.\n"
+                    "nsproxy-flow: open \"/dev/net/tun\" failed.\n"
                     "hints: If you are using OpenWrt, install the package "
                     "'kmod-tun'.\n"
                     "       If you are inside LXC or Docker container, add "
@@ -389,8 +391,8 @@ static int unshare_net(void)
         return 1;
     }
     if (errno == ENOSYS || errno == EINVAL) {
-        fprintf(stderr, "nsproxy: create net_namespace failed.\n"
-                        "nsproxy: This kernel may not have net_namespace "
+        fprintf(stderr, "nsproxy-flow: create net_namespace failed.\n"
+                        "nsproxy-flow: This kernel may not have net_namespace "
                         "support enabled.\n");
         exit(EXIT_FAILURE);
     }
@@ -402,7 +404,7 @@ static int unshare_net(void)
     /* unprivileged approach */
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET) == -1) {
         fprintf(stderr,
-                "nsproxy: create net_namespace failed: %s\n"
+                "nsproxy-flow: create net_namespace failed: %s\n"
                 "hint: If you are using Debian <= 10, add the following "
                 "content to /etc/sysctl.d/70-unprivileged-userns.conf\n"
                 "    kernel.unprivileged_userns_clone=1\n"
@@ -415,7 +417,7 @@ static int unshare_net(void)
     /* deny setgroups is regular practice, also check userns succeeded on ubuntu */
     if ((nwrite = write_string("/proc/self/setgroups", "deny")) < 0) {
         fprintf(stderr,
-                "nsproxy: set groups failed: %s\n"
+                "nsproxy-flow: set groups failed: %s\n"
                 "hints: If you are using Ubuntu >= 23.10, add the following "
                 "content to /etc/sysctl.d/70-apparmor-userns.conf\n"
                 "    kernel.apparmor_restrict_unprivileged_userns=0\n"
@@ -507,7 +509,7 @@ static int recv_fd(int sock)
     cmsg = CMSG_FIRSTHDR(&msg);
     if (cmsg == NULL || cmsg->cmsg_type != SCM_RIGHTS
         || cmsg->cmsg_len != CMSG_LEN(sizeof(ret))) {
-        fprintf(stderr, "nsproxy: bad cmsg in recv_fd()\n");
+        fprintf(stderr, "nsproxy-flow: bad cmsg in recv_fd()\n");
         exit(EXIT_FAILURE);
     }
 
@@ -607,7 +609,7 @@ static int child(int sk, char *cmd[])
 
     if (execvp(cmd[0], cmd) == -1) {
         if (errno == ENOENT) {
-            fprintf(stderr, "nsproxy: Command not found: %s\n", cmd[0]);
+            fprintf(stderr, "nsproxy-flow: Command not found: %s\n", cmd[0]);
             exit(EXIT_FAILURE);
         } else {
             perror("execvp()");
@@ -684,7 +686,7 @@ int main(int argc, char *argv[])
     }
 
     if (optind >= argc) {
-        fprintf(stderr, "nsproxy: missing argument \"COMMAND\".\n");
+        fprintf(stderr, "nsproxy-flow: missing argument \"COMMAND\".\n");
         exit(EXIT_FAILURE);
     }
 
@@ -702,18 +704,18 @@ int main(int argc, char *argv[])
         char *sep;
 
         if ((sep = strchr(auth, ':')) == NULL) {
-            fprintf(stderr, "nsproxy: bad '-a' option, see '--help'\n");
+            fprintf(stderr, "nsproxy-flow: bad '-a' option, see '--help'\n");
             exit(EXIT_FAILURE);
         }
 
         ulen = sep - auth;
         plen = strlen(sep + 1);
         if (ulen == 0 || (plen == 0 && !ishttp)) {
-            fprintf(stderr, "nsproxy: bad '-a' option, see '--help'\n");
+            fprintf(stderr, "nsproxy-flow: bad '-a' option, see '--help'\n");
             exit(EXIT_FAILURE);
         }
         if (ulen >= sizeof(conf.proxyuser) || plen >= sizeof(conf.proxypass)) {
-            fprintf(stderr, "nsproxy: bad '-a' option: too long\n");
+            fprintf(stderr, "nsproxy-flow: bad '-a' option: too long\n");
             exit(EXIT_FAILURE);
         }
 
@@ -725,7 +727,7 @@ int main(int argc, char *argv[])
     }
 
     if (ishttp && isdirect) {
-        fprintf(stderr, "nsproxy: can't use -H and -D together.\n");
+        fprintf(stderr, "nsproxy-flow: can't use -H and -D together.\n");
         exit(EXIT_FAILURE);
     } else if (ishttp) {
         conf.proxytype = PROXY_HTTP;
@@ -740,7 +742,7 @@ int main(int argc, char *argv[])
         struct addrinfo hints = { .ai_family = AF_UNSPEC };
         struct addrinfo *result;
         if (getaddrinfo(serv, port, &hints, &result) != 0) {
-            fprintf(stderr, "nsproxy: unsupported proxy server address.\n");
+            fprintf(stderr, "nsproxy-flow: unsupported proxy server address.\n");
             exit(EXIT_FAILURE);
         }
         if (result->ai_family == AF_INET) {
@@ -754,7 +756,7 @@ int main(int argc, char *argv[])
                       sizeof(conf.proxysrv));
             conf.proxyport = ntohs(sa6->sin6_port);
         } else {
-            fprintf(stderr, "nsproxy: unsupported proxy server address.\n");
+            fprintf(stderr, "nsproxy-flow: unsupported proxy server address.\n");
             exit(EXIT_FAILURE);
         }
         freeaddrinfo(result);
@@ -773,11 +775,11 @@ int main(int argc, char *argv[])
             /* [ipv6] or [ipv6_addr]:port */
             ipbegin = sv + 1;
             if ((ipend = strchr(ipbegin, ']')) == NULL) {
-                fprintf(stderr, "nsproxy: bad '-d' option: invalid \"IP\"\n");
+                fprintf(stderr, "nsproxy-flow: bad '-d' option: invalid \"IP\"\n");
                 exit(EXIT_FAILURE);
             }
             if (*(ipend + 1) != '\0' && *(ipend + 1) != ':') {
-                fprintf(stderr, "nsproxy: bad '-d' option: invalid \"IP\"\n");
+                fprintf(stderr, "nsproxy-flow: bad '-d' option: invalid \"IP\"\n");
                 exit(EXIT_FAILURE);
             }
             sep = strchr(ipend + 1, ':');
@@ -786,7 +788,7 @@ int main(int argc, char *argv[])
             ipbegin = sv;
             sep = strchr(sv, ':');
             if (sep != strrchr(sv, ':')) {
-                fprintf(stderr, "nsproxy: bad '-d' option: IPv6 must be enclosed "
+                fprintf(stderr, "nsproxy-flow: bad '-d' option: IPv6 must be enclosed "
                                 "in []\n");
                 exit(EXIT_FAILURE);
             }
@@ -796,7 +798,7 @@ int main(int argc, char *argv[])
         /* check iplen */
         iplen = ipend - ipbegin;
         if (iplen == 0 || iplen > IP_MAXLEN) {
-            fprintf(stderr, "nsproxy: bad '-d' option: invalid \"IP\"\n");
+            fprintf(stderr, "nsproxy-flow: bad '-d' option: invalid \"IP\"\n");
             exit(EXIT_FAILURE);
         }
 
@@ -805,7 +807,7 @@ int main(int argc, char *argv[])
             char *endptr;
             long val = strtol(sep + 1, &endptr, 10);
             if (val <= 0 || val > 65535 || *endptr != '\0') {
-                fprintf(stderr, "nsproxy: bad '-d' option: invalid \"PORT\"\n");
+                fprintf(stderr, "nsproxy-flow: bad '-d' option: invalid \"PORT\"\n");
                 exit(EXIT_FAILURE);
             }
             port = val;
@@ -817,7 +819,7 @@ int main(int argc, char *argv[])
         conf.dnsport = port;
         conf.dnstype = dns[0] == 't' ? DNS_REDIR_TCP : DNS_REDIR_UDP;
     } else {
-        fprintf(stderr, "nsproxy: bad '-d' option, see '--help'\n");
+        fprintf(stderr, "nsproxy-flow: bad '-d' option, see '--help'\n");
         exit(EXIT_FAILURE);
     }
 

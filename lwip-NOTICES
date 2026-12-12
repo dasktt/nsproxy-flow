@@ -1,0 +1,10 @@
+Additional copyright notices from the bundled lwIP sources and headers:
+
+Copyright (c) 2001-2004 Swedish Institute of Computer Science.
+Copyright (c) 2010 Inico Technologies Ltd.
+Copyright (c) 2017 Dirk Ziegelmeier.
+Copyright (c) 2017 The MINIX 3 Project.
+All rights reserved.
+
+The redistribution conditions and disclaimer in lwip/COPYING apply to
+each of the above notices.

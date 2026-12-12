@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13:
+ * request larger UDP socket buffers and report receive queue overflow.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,12 +19,35 @@
  */
 #include "skutils.h"
 
+#include <inttypes.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include "proxy.h"
+
+/* Allow for bursts and sk_buff overhead. Linux clamps the request to
+   the host's limits; this is not a guaranteed buffer size. */
+#define NSPROXY_UDP_SOCKBUF (4 * 1024 * 1024)
+
+static void configure_udp_socket(const struct skinfo *info, int sfd)
+{
+    const int size = NSPROXY_UDP_SOCKBUF;
+    int rcvbuf, sndbuf;
+    socklen_t len = sizeof(rcvbuf);
+
+    setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+    setsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    if (setsockopt(sfd, SOL_SOCKET, SO_RXQ_OVFL, &(int){ 1 }, sizeof(int)) < 0)
+        loglv1("SO_RXQ_OVFL unavailable: %s", strerror(errno));
+
+    if (nsproxy_verbose_level__ >= 2
+        && getsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &len) == 0
+        && getsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) == 0)
+        loglv2("Forwarding %s:%u/%s: UDP socket buffers rcvbuf=%d sndbuf=%d",
+               info->addr, (unsigned)info->port, info->proto, rcvbuf, sndbuf);
+}
 
 int skutils_connect(struct skinfo *info, const char *ip, uint16_t port, int type)
 {
@@ -47,9 +72,10 @@ int skutils_connect(struct skinfo *info, const char *ip, uint16_t port, int type
         return ret;
     }
 
-    /* try to enable TCP_NODELAY, failure is not checked */
     if (type == SOCK_STREAM)
         setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, &(int){ 1 }, sizeof(int));
+    else if (type == SOCK_DGRAM)
+        configure_udp_socket(info, sfd);
 
     if (connect(sfd, ai->ai_addr, ai->ai_addrlen) == -1) {
         if (errno != EINPROGRESS) {
@@ -124,11 +150,47 @@ ssize_t skutils_sendmsg(struct skinfo *info, int sfd, struct msghdr *msg)
     return nsent;
 }
 
-ssize_t skutils_recv(struct skinfo *info, int sfd, char *data, size_t size)
+static ssize_t recv_datagram(struct skinfo *info, int sfd, char *data, size_t size)
 {
+    struct iovec iov = { .iov_base = data, .iov_len = size };
+    _Alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(uint32_t))];
+    struct msghdr msg = { .msg_iov = &iov,
+                          .msg_iovlen = 1,
+                          .msg_control = cbuf,
+                          .msg_controllen = sizeof(cbuf) };
+    struct cmsghdr *cmsg;
     ssize_t nread;
 
-    if ((nread = recv(sfd, data, size, 0)) == -1)
+    if ((nread = recvmsg(sfd, &msg, 0)) == -1)
+        return -1;
+
+    /* SO_RXQ_OVFL is cumulative per socket and wraps at 32 bits. */
+    for (cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        uint32_t mark, delta;
+
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SO_RXQ_OVFL
+            || cmsg->cmsg_len < CMSG_LEN(sizeof(mark)))
+            continue;
+
+        memcpy(&mark, CMSG_DATA(cmsg), sizeof(mark));
+        delta = mark - info->rxq_drop_mark;
+        if (!delta)
+            break;
+        info->rxq_drop_mark = mark;
+        info->udp->kernel_drops += delta;
+        logwarn("skutils_recv: kernel dropped %u datagrams on %s:%u/%s"
+                " (total %" PRIu64 ")", (unsigned)delta, info->addr,
+                (unsigned)info->port, info->proto, info->udp->kernel_drops);
+        break;
+    }
+    return nread;
+}
+
+ssize_t skutils_recv(struct skinfo *info, int sfd, char *data, size_t size)
+{
+    ssize_t nread = info->udp ? recv_datagram(info, sfd, data, size)
+                              : recv(sfd, data, size, 0);
+    if (nread == -1)
         return -errno;
 
     info->nread += nread;

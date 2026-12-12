@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-13 to identify fork logs.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -43,10 +44,10 @@
 #define STRINGIFY(a) STRINGIFY_(a)
 #define STRINGIFY_(a) #a
 
-#define loglv(lv, str, ...)                                        \
-    do {                                                           \
-        if (nsproxy_verbose_level__ >= lv)                         \
-            fprintf(stderr, "[nsproxy] " str "\n", ##__VA_ARGS__); \
+#define loglv(lv, str, ...)                                             \
+    do {                                                                \
+        if (nsproxy_verbose_level__ >= lv)                              \
+            fprintf(stderr, "[nsproxy-flow] " str "\n", ##__VA_ARGS__); \
     } while (0)
 
 /* log to user */

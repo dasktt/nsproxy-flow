@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13:
+ * isolate SOCKS5 UDP flows, retain pending datagrams and account for drops.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,6 +19,7 @@
  */
 #include "core.h"
 
+#include <inttypes.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -40,6 +43,51 @@
 #include "socks.h"
 #include "tcpdns.h"
 
+/* Cumulative UDP diagnostics across all flows owned by this core. */
+struct udpstats {
+    /* application -> proxy (TUN input) */
+    uint64_t app_rx_pkts;
+    uint64_t app_rx_bytes;
+    uint64_t app_q_drops;   /* newest datagram discarded on overflow */
+    uint64_t app_q_discard; /* unsent datagrams on flow teardown */
+    uint64_t app_q_depth_max;
+
+    /* application -> proxy (socket output) */
+    uint64_t proxy_tx_pkts;
+    uint64_t proxy_tx_bytes;
+    uint64_t proxy_tx_eagain; /* send attempts that hit EAGAIN, kept */
+    uint64_t proxy_tx_err;
+    uint64_t proxy_tx_drop; /* individual send failures, flow kept */
+
+    /* proxy -> application */
+    struct udp_rx_stats rx;
+    uint64_t proxy_rx_pkts;
+    uint64_t proxy_rx_bytes;
+    uint64_t lwip_tx_pkts;
+    uint64_t lwip_tx_bytes;
+    uint64_t lwip_tx_drops; /* udp_send returned an error */
+
+    /* TUN output */
+    uint64_t tun_tx_drops;
+
+    /* payload size histogram: <128, <256, <512, <1024, <1400, rest */
+    uint64_t size_hist[6];
+};
+
+static void udpstats_received(struct udpstats *st, size_t len)
+{
+    static const unsigned limits[] = { 128, 256, 512, 1024, 1400 };
+    size_t bucket = 0;
+
+    static_assert(arraysizeof(st->size_hist) == arraysizeof(limits) + 1,
+                  "missing UDP histogram bucket");
+    while (bucket < arraysizeof(limits) && len >= limits[bucket])
+        bucket++;
+    st->size_hist[bucket]++;
+    st->app_rx_pkts++;
+    st->app_rx_bytes += len;
+}
+
 /* forward between a TCP 4-tuple and a proxy connection */
 struct tcp_forward {
     struct corectx *core;
@@ -54,6 +102,14 @@ struct tcp_forward {
     uint8_t lwipeof;
 };
 
+/* Owns pending datagrams until sent, dropped or the flow is destroyed. */
+struct udp_queue {
+    struct pbuf **packets;
+    unsigned count;
+    unsigned capacity;
+    uint8_t enobufs_retry; /* head already deferred once for ENOBUFS */
+};
+
 /* forward between a UDP 4-tuple and a proxy connection */
 struct udp_forward {
     struct corectx *core;
@@ -61,8 +117,16 @@ struct udp_forward {
     struct udp_forward *next;
     struct proxy *proxy;
     struct udp_pcb *pcb;
-    struct pbuf *rcvq[8]; /* mitigate DNS re-trans during assoc for UX */
-    int nrcvq;
+    struct udp_queue queue;
+    /* A SOCKS5 relay may remember just one client endpoint per association.
+       Keep the control connection paired with this flow's UDP socket. */
+    struct proxy *assoc;
+    uint8_t retry_exp;
+    uint8_t retry_ticks;
+    /* actual destination of this flow, which is not always pcb->local_ip:
+       redirected UDP DNS is DNAT'ed to the configured resolver */
+    char dst_ip[IP_MAXLEN + 1];
+    uint16_t dst_port;
     int gc;
 };
 
@@ -83,11 +147,9 @@ struct corectx {
     struct tcp_forward *tcplst;
     struct udp_forward *udplst;
 
-    /* a single associate connection for all udp_forward */
-    struct proxy *udpassoc;
-    int assocretries;
-    int assoccd;
-    uint8_t assocready;
+    /* UDP diagnostics, see struct udpstats */
+    struct udpstats udpstats;
+    uint8_t udp_sending; /* tun_output is synchronous within udp_send */
 };
 
 static int is_gateway(const struct netif *netif, const ip_addr_t *addr)
@@ -143,6 +205,8 @@ static err_t tun_output(struct corectx *core, struct pbuf *p)
     static_assert(arraysizeof(iov) <= UIO_MAXIOV, "???");
 
     if (p->tot_len > NSPROXY_MTU) {
+        if (core->udp_sending)
+            core->udpstats.tun_tx_drops++;
         LWIP_DEBUGF(NETIF_DEBUG, ("tun_output: packet too large\n"));
         return ERR_IF;
     }
@@ -173,6 +237,9 @@ static err_t tun_output(struct corectx *core, struct pbuf *p)
 
         free(heapbuff);
     }
+
+    if (core->udp_sending && nwrite != p->tot_len)
+        core->udpstats.tun_tx_drops++;
 
     if (nwrite == -1 && errno == EAGAIN) {
         /* ERR_OK is same as frame dropped at link-layer. This is fine since TUN
@@ -232,15 +299,72 @@ static void core_tunfd_epcb_events(struct epcb_ops *epcb, unsigned int events)
     tun_input(core);
 }
 
+/* Take ownership of p, including when a full FIFO rejects the new arrival. */
+static void udp_queue_push(struct udp_forward *fwd, struct pbuf *p)
+{
+    struct udp_queue *q = &fwd->queue;
+    struct udpstats *st = &fwd->core->udpstats;
+
+    udpstats_received(st, p->tot_len);
+    if (q->count == NSPROXY_UDP_QUEUE_MAX) {
+        st->app_q_drops++;
+        pbuf_free(p);
+        return;
+    }
+
+    if (q->count == q->capacity) {
+        unsigned capacity = q->capacity ? q->capacity * 2 : 16;
+        struct pbuf **packets;
+
+        if (capacity > NSPROXY_UDP_QUEUE_MAX)
+            capacity = NSPROXY_UDP_QUEUE_MAX;
+        packets = realloc(q->packets, capacity * sizeof(*packets));
+        if (!packets)
+            oom();
+        q->packets = packets;
+        q->capacity = capacity;
+    }
+
+    /* With MEM_LIBC_MALLOC, even a short packet can pin a full TUN buffer.
+       Compact only packets known to wait, not the immediate-send path. */
+    if ((!fwd->proxy || q->count) && p->tot_len < NSPROXY_MTU) {
+        struct pbuf *compact = pbuf_clone(PBUF_RAW, PBUF_RAM, p);
+        if (compact) {
+            pbuf_free(p);
+            p = compact;
+        }
+    }
+    q->packets[q->count++] = p;
+    if (q->count > st->app_q_depth_max)
+        st->app_q_depth_max = q->count;
+}
+
+static void udp_queue_consume(struct udp_queue *q, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++)
+        pbuf_free(q->packets[i]);
+    q->count -= count;
+    if (count && q->count)
+        memmove(q->packets, q->packets + count, q->count * sizeof(*q->packets));
+}
+
+static void udp_refresh_timeout(struct udp_forward *fwd)
+{
+    fwd->gc = fwd->pcb->local_port == 53 ? NSPROXY_DNS_IDLE_TIMEOUT
+                                         : NSPROXY_UDP_IDLE_TIMEOUT;
+}
+
 /* Create a new udp_forward instance and add to list */
-static struct udp_forward *udp_forward_create(struct corectx *core)
+static struct udp_forward *udp_forward_create(struct corectx *core,
+                                              struct udp_pcb *pcb)
 {
     struct udp_forward *fwd = calloc(1, sizeof(*fwd));
     if (fwd == NULL)
         oom();
 
     fwd->core = core;
-    fwd->gc = NSPROXY_UDP_IDLE_TIMEOUT;
+    fwd->pcb = pcb;
+    udp_refresh_timeout(fwd);
 
     /* add to head */
     fwd->next = core->udplst;
@@ -250,6 +374,16 @@ static struct udp_forward *udp_forward_create(struct corectx *core)
     core->udplst = fwd;
 
     return fwd;
+}
+
+static void udp_forward_disconnect(struct udp_forward *fwd)
+{
+    if (fwd->proxy)
+        proxy_put(fwd->proxy);
+    if (fwd->assoc)
+        proxy_put(fwd->assoc);
+    fwd->proxy = NULL;
+    fwd->assoc = NULL;
 }
 
 /* Destroy a udp_forward instance and remove from list */
@@ -267,46 +401,34 @@ static void udp_forward_destroy(struct udp_forward *fwd)
         fwd->next->prev = fwd->prev;
     }
 
-    /* free receive queue */
-    while (fwd->nrcvq --> 0) /* out of tricks, it's time to bite a lighter */
-        pbuf_free(fwd->rcvq[fwd->nrcvq]);
+    core->udpstats.app_q_discard += fwd->queue.count;
+    udp_queue_consume(&fwd->queue, fwd->queue.count);
+    free(fwd->queue.packets);
 
-    if (fwd->pcb) {
-        udp_recv(fwd->pcb, NULL, NULL);
-        udp_remove(fwd->pcb);
-    }
-
-    if (fwd->proxy)
-        proxy_put(fwd->proxy);
-
+    udp_recv(fwd->pcb, NULL, NULL);
+    udp_remove(fwd->pcb);
+    udp_forward_disconnect(fwd);
     free(fwd);
 }
 
-/* Try to recv data from proxy server and send to application
-   If return value is not ERR_OK, fwd was free'ed, caller should not continue */
+/* Drain replies to the application. ERR_ABRT frees fwd. */
 static err_t udp_proxy_input(struct udp_forward *fwd)
 {
     struct proxy *proxy = fwd->proxy;
-    struct udp_pcb *pcb = fwd->pcb;
+    struct udpstats *st = &fwd->core->udpstats;
     char *buffer;
-    struct pbuf *p = NULL;
     err_t ret;
 
-    fwd->gc = fwd->pcb->local_port == 53 ? NSPROXY_DNS_IDLE_TIMEOUT
-                                         : NSPROXY_UDP_IDLE_TIMEOUT;
+    udp_refresh_timeout(fwd);
 
     if ((buffer = malloc(UDP_PACKET_MAXLEN)) == NULL)
         oom();
 
     for (;;) {
+        struct pbuf *p;
         err_t err;
-        ssize_t nread;
+        ssize_t nread = proxy_recv(proxy, buffer, UDP_PACKET_MAXLEN);
 
-        p = pbuf_alloc_reference(buffer, UDP_PACKET_MAXLEN, PBUF_REF);
-        if (p == NULL)
-            oom();
-
-        nread = proxy_recv(proxy, p->payload, p->len);
         if (nread == -EAGAIN) {
             proxy_evctl(proxy, EPOLLIN, EVSET);
             ret = ERR_OK;
@@ -318,92 +440,104 @@ static err_t udp_proxy_input(struct udp_forward *fwd)
             break;
         }
 
-        pbuf_realloc(p, nread); /* set p->tot_len = nread */
-        err = udp_send(pcb, p);
-        if (err != ERR_OK && err != ERR_MEM) {
+        p = pbuf_alloc_reference(buffer, nread, PBUF_REF);
+        if (!p)
+            oom();
+        st->proxy_rx_pkts++;
+        st->proxy_rx_bytes += nread;
+
+        fwd->core->udp_sending = 1;
+        err = udp_send(fwd->pcb, p);
+        fwd->core->udp_sending = 0;
+        /* PBUF_REF lets us reuse the payload buffer after udp_send(). */
+        pbuf_free(p);
+        if (err == ERR_OK) {
+            st->lwip_tx_pkts++;
+            st->lwip_tx_bytes += nread;
+        } else {
+            st->lwip_tx_drops++;
+            if (err == ERR_MEM)
+                continue; /* transient lwIP buffer pressure */
             logwarn("udp_proxy_input: udp_send() failed, destroy fwd");
             udp_forward_destroy(fwd);
             ret = ERR_ABRT;
             break;
         }
-        /* ERR_MEM: TX queue full, ignore and drop */
-
-        /* tun_output() is synchronous, reuse pbuf is possile, but we follow
-           lwIP API semantics: call pbuf_free() immediately after udp_send().
-           But recycle buffer is safe, PBUF_REF is volatile and lwIP will copy
-           data if they need. */
-        pbuf_free(p);
-        p = NULL;
     }
 
-    if (p)
-        pbuf_free(p);
     free(buffer);
 
     return ret;
 }
 
-/* Try to send data to proxy server, data already in fwd->rcvq
-   If return value is not ERR_OK, fwd was free'ed, caller should not continue */
-static err_t udp_proxy_output(struct udp_forward *fwd)
+/* proxy_send needs contiguous data. Reuse one large scratch buffer per flush. */
+static ssize_t udp_send_packet(struct proxy *proxy, struct pbuf *p, char **scratch)
 {
-    struct proxy *proxy = fwd->proxy;
-    ssize_t i, nsent;
-    struct pbuf *p;
-    char *heapbuff = NULL;
+    char small[2048];
+    char *data = small;
 
-    fwd->gc = fwd->pcb->local_port == 53 ? NSPROXY_DNS_IDLE_TIMEOUT
-                                         : NSPROXY_UDP_IDLE_TIMEOUT;
+    if (p->len == p->tot_len)
+        return proxy_send(proxy, p->payload, p->tot_len);
 
-    /* send all */
-    for (i = 0; i < fwd->nrcvq; i++) {
-        p = fwd->rcvq[i];
-        if (p->len == p->tot_len) {
-            /* only single pbuf in chain */
-            nsent = proxy_send(proxy, p->payload, p->tot_len);
-        } else {
-            char stkbuff[2048];
-            if (p->tot_len <= sizeof(stkbuff)) {
-                /* prefer use stack buffer */
-                pbuf_copy_partial(p, stkbuff, p->tot_len, 0);
-                nsent = proxy_send(proxy, stkbuff, p->tot_len);
-            } else {
-                if (heapbuff == NULL) {
-                    if ((heapbuff = malloc(UDP_PACKET_MAXLEN)) == NULL)
-                        oom();
-                }
-                pbuf_copy_partial(p, heapbuff, p->tot_len, 0);
-                nsent = proxy_send(proxy, heapbuff, p->tot_len);
-            }
-        }
-        /* EAGAIN is not fatal error, and will not handle in UDP, ignore */
-        if (nsent < 0 && nsent != -EAGAIN) {
-            logwarn("udp_proxy_output: proxy err: %s", strerror(-nsent));
-            goto failed_abort;
-        }
-        /* don't pbuf_free(p) here, if some packet sent succeed and some failed,
-           it will leave a half-free'ed rcvq. */
+    if (p->tot_len > sizeof(small)) {
+        if (!*scratch && (*scratch = malloc(UDP_PACKET_MAXLEN)) == NULL)
+            oom();
+        data = *scratch;
     }
-
-    for (i = 0; i < fwd->nrcvq; i++)
-        pbuf_free(fwd->rcvq[i]);
-    fwd->nrcvq = 0;
-
-    /* rcvq drained */
-    proxy_evctl(proxy, EPOLLOUT, EVCLR);
-
-    free(heapbuff);
-    return ERR_OK;
-
-failed_abort:
-    udp_forward_destroy(fwd);
-    free(heapbuff);
-    return ERR_ABRT;
+    pbuf_copy_partial(p, data, p->tot_len, 0);
+    return proxy_send(proxy, data, p->tot_len);
 }
 
-/* called by lwip when data has received from application,
-   this function push the received data to receive queue
-*/
+/* Consume only the sent or individually dropped prefix. ERR_ABRT frees fwd. */
+static err_t udp_proxy_output(struct udp_forward *fwd)
+{
+    struct udp_queue *q = &fwd->queue;
+    struct udpstats *st = &fwd->core->udpstats;
+    char *scratch = NULL;
+    unsigned i;
+    int fatal = 0;
+
+    udp_refresh_timeout(fwd);
+    for (i = 0; i < q->count; i++) {
+        ssize_t nsent = udp_send_packet(fwd->proxy, q->packets[i], &scratch);
+        if (nsent >= 0) {
+            st->proxy_tx_pkts++;
+            st->proxy_tx_bytes += nsent;
+        } else if (nsent == -EAGAIN) {
+            st->proxy_tx_eagain++;
+            break;
+        } else {
+            st->proxy_tx_err++;
+            /* ENOBUFS can occur on a writable socket. Retry only once. */
+            if (nsent == -ENOBUFS && !q->enobufs_retry) {
+                q->enobufs_retry = 1;
+                break;
+            }
+            if (nsent != -ENOBUFS && nsent != -EMSGSIZE) {
+                logwarn("udp_proxy_output: proxy err: %s", strerror(-nsent));
+                fatal = 1;
+                break;
+            }
+            st->proxy_tx_drop++;
+        }
+        q->enobufs_retry = 0;
+    }
+
+    free(scratch);
+    udp_queue_consume(q, i);
+    /* A pending queue relies on EPOLLOUT even if the client goes silent. */
+    if (fatal
+        || proxy_evctl(fwd->proxy, EPOLLOUT, q->count ? EVSET : EVCLR) < 0) {
+        udp_forward_destroy(fwd);
+        return ERR_ABRT;
+    }
+    return ERR_OK;
+}
+
+static void udp_assoc_start(struct udp_forward *fwd);
+
+/* Only an empty -> nonempty transition needs to start work. A backlog
+   already waits for EPOLLOUT, an association handshake or a retry tick. */
 static void udp_lwip_received(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                               const ip_addr_t *addr, u16_t port)
 {
@@ -414,43 +548,37 @@ static void udp_lwip_received(void *arg, struct udp_pcb *pcb, struct pbuf *p,
         return;
     }
 
-    if (fwd->nrcvq == arraysizeof(fwd->rcvq)) {
-        /* receive queue full, drop oldest data in queue and enqueue this */
-        pbuf_free(fwd->rcvq[0]);
-        memmove(fwd->rcvq, fwd->rcvq + 1,
-                (arraysizeof(fwd->rcvq) - 1) * sizeof(fwd->rcvq[0]));
-        fwd->rcvq[arraysizeof(fwd->rcvq) - 1] = p;
-    } else {
-        fwd->rcvq[fwd->nrcvq++] = p;
-    }
-
-    if (fwd->proxy)
+    udp_queue_push(fwd, p);
+    if (fwd->queue.count != 1)
+        return;
+    if (fwd->proxy) {
         udp_proxy_output(fwd);
+    } else {
+        udp_refresh_timeout(fwd);
+        if (!fwd->assoc && !fwd->retry_ticks)
+            udp_assoc_start(fwd);
+    }
 }
 
-/* handle event occured in connection connected to proxy server */
+/* Either I/O callback can destroy the flow. */
 static void udp_proxy_io_event(void *userp, unsigned int events)
 {
     struct udp_forward *fwd = userp;
-    err_t err = ERR_OK;
 
-    if (!err && (events & EPOLLIN))
-        err = udp_proxy_input(fwd);
-
-    if (!err && (events & EPOLLOUT))
-        err = udp_proxy_output(fwd);
-
-    if (!err && (events & EPOLLERR))
+    if ((events & EPOLLIN) && udp_proxy_input(fwd) != ERR_OK)
+        return;
+    if ((events & EPOLLOUT) && udp_proxy_output(fwd) != ERR_OK)
+        return;
+    if (events & EPOLLERR)
         udp_forward_destroy(fwd);
 }
 
-/* called by lwip when a udp connection is create
-   this function create a connection to proxy server and set lwip udp_recv() up
-*/
+/* Resolve the destination once, before the first datagram arrives. */
 err_t core_udp_new(struct udp_pcb *pcb)
 {
     struct corectx *core = ip_current_netif()->state;
     struct nspconf *conf = current_nspconf();
+    int proxytype = conf->proxytype;
     struct udp_forward *fwd;
     char local_ip[IPADDR_STRLEN_MAX + 1];
     char remote_ip[IPADDR_STRLEN_MAX + 1];
@@ -466,11 +594,7 @@ err_t core_udp_new(struct udp_pcb *pcb)
     ip = local_ip;
     port = pcb->local_port;
 
-    fwd = udp_forward_create(core);
-    fwd->pcb = pcb;
-    fwd->gc = port == 53 ? NSPROXY_DNS_IDLE_TIMEOUT
-                         : NSPROXY_UDP_IDLE_TIMEOUT;
-
+    fwd = udp_forward_create(core, pcb);
     udp_recv(pcb, udp_lwip_received, fwd);
 
     if (is_gateway(&core->tunif, &pcb->local_ip)) {
@@ -478,87 +602,75 @@ err_t core_udp_new(struct udp_pcb *pcb)
             if (conf->dnstype == DNS_REDIR_TCP) {
                 fwd->proxy = tcpdns_create(core->loop, &udp_proxy_io_event, fwd);
                 goto end;
-            } else {
-                assert(conf->dnstype == DNS_REDIR_UDP);
-                ip = conf->dnssrv;
-                port = conf->dnsport;
-                /* DNAT to DNS server, continue */
             }
+            assert(conf->dnstype == DNS_REDIR_UDP);
+            ip = conf->dnssrv;
+            port = conf->dnsport;
         } else {
             /* forward gateway to host namespace */
             ip = IP_IS_V4(&pcb->local_ip) ? "127.0.0.1" : "::1";
-            fwd->proxy = direct_udp_create(core->loop, &udp_proxy_io_event, fwd,
-                                           ip, port);
-            goto end;
+            proxytype = PROXY_DIRECT;
         }
     }
 
-    if (conf->proxytype == PROXY_SOCKS5 && !core->assocready) {
-        /* leave a pending fwd */
-        fwd->proxy = NULL;
+    if (proxytype == PROXY_SOCKS5) {
+        /* Start UDP ASSOCIATE on the first accepted packet. Remember the
+           actual destination, including DNAT of redirected UDP DNS. */
+        snprintf(fwd->dst_ip, sizeof(fwd->dst_ip), "%s", ip);
+        fwd->dst_port = port;
         return ERR_OK;
-    } else if (conf->proxytype == PROXY_SOCKS5) {
-        fwd->proxy = socks_udp_create(core->loop, &udp_proxy_io_event, fwd, ip,
-                                      port, core->udpassoc);
-    } else if (conf->proxytype == PROXY_DIRECT) {
+    } else if (proxytype == PROXY_DIRECT) {
         fwd->proxy = direct_udp_create(core->loop, &udp_proxy_io_event, fwd, ip,
-                                       port);
+                                       port, &core->udpstats.rx);
     }
 
 end:
-    if (fwd->proxy == NULL) {
-        udp_forward_destroy(fwd);
-        return ERR_ABRT; /* can't handle, return ERR_ABRT to send ICMP unreach */
-    } else {
+    if (fwd->proxy)
         return ERR_OK;
-    }
+    udp_forward_destroy(fwd);
+    return ERR_ABRT; /* ask lwIP to send ICMP unreachable */
 }
 
-/* handle events in in struct proxy, for UDP associate connection */
+/* SOCKS5 control connection for one UDP 4-tuple. */
 static void udp_assoc_io_event(void *userp, unsigned int events)
 {
-    struct corectx *core = userp;
-    struct udp_forward *fwd;
+    struct udp_forward *fwd = userp;
 
-    /* unexpected events on udpassoc connection, clean up and set countdown */
     if (events & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
-        int cdexp = core->assocretries <= 5 ? core->assocretries : 5;
-
-        proxy_put(core->udpassoc);
-        core->udpassoc = NULL;
-        core->assocready = 0;
-        core->assoccd = 1 << cdexp; /* exponent backoff */
-
+        /* Never keep sending to a stale relay port. Retain the queue and
+           reconnect only this flow, with capped exponential backoff. */
+        udp_forward_disconnect(fwd);
+        /* The next timer tick can be immediate. Wait 1..32 full seconds. */
+        fwd->retry_ticks = (1 << fwd->retry_exp) + 1;
+        if (fwd->retry_exp < 5)
+            fwd->retry_exp++;
+        loglv1("SOCKS5 UDP association lost (events=0x%x), retry after %u ticks",
+               events, (unsigned)fwd->retry_ticks);
         return;
     }
 
-    /* interest on EPOLLOUT only once, so now assoc just succeed */
-    proxy_evctl(core->udpassoc, EPOLLOUT, EVCLR);
-    core->assocready = 1;
-    core->assocretries = 0;
-
-    /* connect to proxy for pending fwd */
-    for (fwd = core->udplst; fwd;) {
-        struct udp_pcb *pcb = fwd->pcb;
-        char ip[IPADDR_STRLEN_MAX + 1];
-
-        if (fwd->proxy) { /* not pending */
-            fwd = fwd->next;
-            continue;
-        }
-
-        ipaddr_ntoa_r(&pcb->local_ip, ip, sizeof(ip));
-        fwd->proxy = socks_udp_create(core->loop, &udp_proxy_io_event, fwd, ip,
-                                      pcb->local_port, core->udpassoc);
-        if (fwd->proxy == NULL) {
-            struct udp_forward *next = fwd->next; /* save next in linked-list */
-            udp_forward_destroy(fwd);
-            fwd = next;
-            continue;
-        }
-
-        fwd = fwd->next;
+    /* First writable notification after the handshake. Keep monitoring
+       the control connection for EOF for the lifetime of the relay. */
+    if (proxy_evctl(fwd->assoc, EPOLLOUT, EVCLR) < 0) {
+        udp_forward_destroy(fwd);
+        return;
     }
+    fwd->retry_exp = 0;
+    fwd->proxy = socks_udp_create(fwd->core->loop, &udp_proxy_io_event, fwd,
+                                  fwd->dst_ip, fwd->dst_port, fwd->assoc,
+                                  &fwd->core->udpstats.rx);
+    if (!fwd->proxy) {
+        udp_forward_destroy(fwd);
+        return;
+    }
+    udp_proxy_output(fwd);
+}
+
+static void udp_assoc_start(struct udp_forward *fwd)
+{
+    fwd->assoc = socks_assoc_create(fwd->core->loop, &udp_assoc_io_event, fwd);
+    if (!fwd->assoc)
+        udp_forward_destroy(fwd);
 }
 
 /* Create a new tcp_forward instance and add to list */
@@ -917,6 +1029,32 @@ end:
     }
 }
 
+/* Dump cumulative UDP counters on one line, easy to grep or parse.
+   'tag' is "tick" for the periodic dump or "final" for the last one. */
+static void udpstats_dump(struct corectx *core, const char *tag)
+{
+    const struct udpstats *st = &core->udpstats;
+
+    loglv1("[udpstats] %s app-rx=%" PRIu64 "/%" PRIu64 "B q-drop=%" PRIu64
+           " q-discard=%" PRIu64
+           " q-depth-max=%" PRIu64 " proxy-tx=%" PRIu64 "/%" PRIu64
+           "B proxy-tx-eagain=%" PRIu64 " proxy-tx-err=%" PRIu64
+           " proxy-tx-drop=%" PRIu64
+           " proxy-rx=%" PRIu64 "/%" PRIu64 "B lwip-tx=%" PRIu64 "/%" PRIu64
+           "B lwip-tx-drop=%" PRIu64 " tun-drop=%" PRIu64 " kdrop=%" PRIu64
+           " udp-bad=%" PRIu64 " sizes=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+           "/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+           tag, st->app_rx_pkts, st->app_rx_bytes, st->app_q_drops,
+           st->app_q_discard, st->app_q_depth_max, st->proxy_tx_pkts,
+           st->proxy_tx_bytes, st->proxy_tx_eagain, st->proxy_tx_err,
+           st->proxy_tx_drop, st->proxy_rx_pkts,
+           st->proxy_rx_bytes, st->lwip_tx_pkts, st->lwip_tx_bytes,
+           st->lwip_tx_drops, st->tun_tx_drops, st->rx.kernel_drops,
+           st->rx.malformed, st->size_hist[0], st->size_hist[1],
+           st->size_hist[2], st->size_hist[3], st->size_hist[4],
+           st->size_hist[5]);
+}
+
 /* call every 1s */
 static void core_gc_tmr(struct corectx *core)
 {
@@ -934,28 +1072,10 @@ static void core_gc_tmr(struct corectx *core)
         struct udp_forward *next = ucur->next;
         if (ucur->gc-- == 0)
             udp_forward_destroy(ucur);
+        else if (ucur->retry_ticks && --ucur->retry_ticks == 0
+                 && ucur->queue.count)
+            udp_assoc_start(ucur);
         ucur = next;
-    }
-}
-
-/* call every 1s */
-static void core_reassoc_tmr(struct corectx *core)
-{
-    struct loopctx *loop = core->loop;
-
-    if (current_nspconf()->proxytype != PROXY_SOCKS5)
-        return;
-
-    if (core->udpassoc == NULL && !core->assocready) {
-        /* re-associate is needed */
-        if (core->assoccd > 0) {
-            /* exponent backoff countdown */
-            core->assoccd--;
-        } else {
-            /* re-associate */
-            core->udpassoc = socks_assoc_create(loop, &udp_assoc_io_event, core);
-            core->assocretries++;
-        }
     }
 }
 
@@ -974,10 +1094,12 @@ static void core_timerfd_epcb_events(struct epcb_ops *epcb, unsigned int events)
     while (expired--) {
         if (core->timerepoch % 4 == 0) {
             core_gc_tmr(core);
-            core_reassoc_tmr(core);
             ip_reass_tmr();
             ip6_reass_tmr();
             nd6_tmr();
+            /* every 5 seconds, only with -vv or higher */
+            if (nsproxy_verbose_level__ >= 2 && core->timerepoch % 20 == 0)
+                udpstats_dump(core, "tick");
         }
         tcp_tmr();
         core->timerepoch++;
@@ -1041,19 +1163,6 @@ int core_init(struct corectx **core, struct loopctx *loop, int tunfd)
 
     loginfo("core_init: initialized lwIP core forwarding module (corectx)");
 
-    if (current_nspconf()->proxytype == PROXY_SOCKS5) {
-        p->udpassoc = socks_assoc_create(loop, &udp_assoc_io_event, p);
-        p->assocready = 0;
-    } else if (current_nspconf()->proxytype == PROXY_DIRECT) {
-        p->udpassoc = NULL;
-        p->assocready = 1;
-    } else {
-        p->udpassoc = NULL;
-        p->assocready = 0;
-    }
-    p->assocretries = 0;
-    p->assoccd = 0;
-
     *core = p;
     return 0;
 
@@ -1071,8 +1180,9 @@ void core_deinit(struct corectx *core)
     while (core->udplst)
         udp_forward_destroy(core->udplst);
 
-    if (core->udpassoc)
-        proxy_put(core->udpassoc);
+    if (core->udpstats.app_rx_pkts || core->udpstats.proxy_rx_pkts
+        || core->udpstats.rx.kernel_drops || core->udpstats.rx.malformed)
+        udpstats_dump(core, "final");
 
     netif_remove(&core->tunif);
 

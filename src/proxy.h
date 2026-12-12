@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-13 for UDP receive counters.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,6 +20,12 @@
 #include "common.h"
 
 struct proxy;
+
+/* Owned by the forwarding core, shared by its UDP backends. */
+struct udp_rx_stats {
+    uint64_t kernel_drops; /* SO_RXQ_OVFL */
+    uint64_t malformed;    /* bad or fragmented SOCKS5 datagrams */
+};
 
 struct proxy_ops {
     int (*shutdown)(struct proxy *proxy, int how, int rst);

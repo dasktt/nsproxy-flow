@@ -1,5 +1,7 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13:
+ * define the per-flow UDP backlog limit.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -35,6 +37,10 @@
 #define NSPROXY_TCP_IDLE_TIMEOUT 7206
 #define NSPROXY_UDP_IDLE_TIMEOUT 302
 #define NSPROXY_DNS_IDLE_TIMEOUT 16
+
+/* Per-flow backlog during association setup or socket backpressure.
+   This bounds the packet count, not the time spent waiting for a relay. */
+#define NSPROXY_UDP_QUEUE_MAX 256
 
 /* Use lwIP low-level raw API only
    nsproxy hacked into lwIP internal, raw API is more predictable */

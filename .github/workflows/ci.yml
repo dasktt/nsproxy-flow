@@ -1,0 +1,38 @@
+name: Linux build and UDP tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Build and verify installation
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          prefix="$RUNNER_TEMP/nsproxy"
+          cmake --install build --prefix "$prefix"
+          "$prefix/bin/nsproxy-flow" --version | grep -Fx 'nsproxy-flow v1.1.1-flow.1'
+          cmp COPYING "$prefix/share/doc/nsproxy-flow/COPYING"
+          cmp lwip/COPYING "$prefix/share/doc/nsproxy-flow/lwip/COPYING"
+          cmp lwip-NOTICES "$prefix/share/doc/nsproxy-flow/lwip-NOTICES"
+      - name: Run local tests
+        run: |
+          python -m pip install pytest
+          if [[ -r /dev/net/tun && -w /dev/net/tun ]] && unshare --user --map-root-user --net true; then
+            python -m pytest -q tests/test_000smoke.py tests/test_udp_flows.py tests/test_stream_watch.py
+          else
+            echo "::warning::TUN or user namespaces unavailable; running only tests without nsproxy"
+            python -m pytest -q tests/test_stream_watch.py tests/test_udp_flows.py \
+              -k 'stream_watch or unmatched_reply or socks5_direct_baseline or relay_does_not_mix_flows'
+          fi

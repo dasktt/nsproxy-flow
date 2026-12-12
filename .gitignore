@@ -1,8 +1,12 @@
+# Modified by the nsproxy-flow project on 2026-12-13 for Nix and CI.
 /nsproxy-*.tar.xz
 /build-*/
 /build/
+/result
+/result-*
 
 /.*/
+!/.github/
 
 __pycache__/
 

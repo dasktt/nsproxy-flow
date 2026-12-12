@@ -27,9 +27,11 @@ REQUIREMENTS
  - shadowsocks-rust
  - iperf3
  - CoreDNS
+ - dig
  - Python3 with pytest
 
-Dependencies should installed in $PATH
+Install these dependencies on PATH for the full suite. For the standalone
+UDP flow tests, see below.
 
 
 USAGE
@@ -76,3 +78,80 @@ compile commands for Valgrind testing:
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_C_FLAGS="-fno-omit-frame-pointer"
     cmake --build build
+
+
+UDP FLOW TESTS (nsproxy-flow)
+----------
+
+From the project root, build ./build/nsproxy-flow as described in README.
+The following tests use Python 3 and pytest. The integration cases require
+user and network namespaces and access to /dev/net/tun. They start their
+own SOCKS5 relay and echo server on ephemeral loopback ports. No external
+proxy, STUN server or non-loopback host address is required.
+
+  python3 -m pytest -q tests/test_000smoke.py tests/test_udp_flows.py \
+    tests/test_stream_watch.py
+
+The relay maps a test destination (192.0.2.1) to the local echo server.
+The client checks sequence numbers, flow IDs and payloads. The isolation
+test matches STUN transaction IDs across three sockets, since packet counts
+alone cannot detect replies delivered to the wrong socket.
+
+Optional send and TUN write fault injection requires Linux strace:
+
+  NSPROXY_FAULT_TEST=1 python3 -m pytest -q tests/test_udp_flows.py \
+    -k partial_flush
+
+To test an existing SOCKS5 relay and STUN server, set both endpoints to
+HOST:PORT (IPv4 or hostname). The relay must support UDP without
+authentication. Replace the example names with reachable servers:
+
+  NSPROXY_TEST_SOCKS5=proxy.example:1080 \
+  NSPROXY_TEST_STUN=stun.example:3478 \
+    python3 -m pytest -q -s tests/test_udp_flows.py -k test_stun_
+
+The parallel test checks reply ownership. The comparison test runs the
+same probe through nsproxy-flow and a native SOCKS5 client in sequence.
+Differences between runs do not establish where a packet was lost.
+
+
+UDP DIAGNOSTICS (nsproxy-flow)
+----------
+
+After UDP activity, -v prints cumulative [udpstats] counters at exit.
+-vv adds five-second snapshots and per-packet logs, which can affect timing.
+At normal exit the datagram counts satisfy:
+
+  app-rx = proxy-tx + proxy-tx-drop + q-drop + q-discard
+
+  app-rx           Datagrams received from the application via lwIP.
+  proxy-tx         Datagrams accepted by the backend, not confirmed delivery.
+  proxy-tx-drop    Individual datagrams discarded after send errors.
+  q-drop           New arrivals rejected at capacity.
+  q-discard        Queued datagrams discarded at flow teardown.
+  q-depth-max      Largest queue observed on a single flow.
+  proxy-tx-eagain  Blocked send attempts, retried when writable.
+  proxy-tx-err     Other failed attempts, including retries.
+  proxy-rx         Replies received from the backend.
+  lwip-tx          Replies accepted by lwIP.
+  lwip-tx-drop     Failed udp_send calls.
+  tun-drop         Failed UDP packet writes to TUN; may overlap lwip-tx-drop.
+  kdrop            Kernel receive queue drops reported via SO_RXQ_OVFL.
+  udp-bad          Malformed or fragmented SOCKS5 datagrams discarded.
+  sizes            Payload histogram with boundaries at 128, 256, 512,
+                   1024 and 1400 bytes.
+
+During a run, the difference in the equation is the pending backlog.
+Linux reports socket drops on a later receive, so final drops may be absent.
+For namespace counters and receive gaps without packet logging, run:
+
+  python3 tests/tools/stream_watch.py --seconds 30
+
+Use --pid to select the proxy parent when multiple instances are running.
+The tool samples interface traffic and IPv4 UDP counters across all flows.
+Gaps include idle time and are limited by the polling interval. Optional
+--pipewire reports system-wide error deltas from pw-top, not per-flow loss.
+
+
+Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13 to
+document additional UDP tests and diagnostics.

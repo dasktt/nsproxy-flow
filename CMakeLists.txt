@@ -1,6 +1,8 @@
-cmake_minimum_required(VERSION 3.10)
+# Modified by the nsproxy-flow project on 2026-12-13:
+# name fork builds separately and install documentation and license notices.
+cmake_minimum_required(VERSION 3.13)
 
-project(nsproxy VERSION 1.1.1 LANGUAGES C)
+project(nsproxy-flow VERSION 1.1.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
@@ -36,6 +38,8 @@ add_executable(nsproxy
     src/tcpdns.c
 )
 
+set_target_properties(nsproxy PROPERTIES OUTPUT_NAME nsproxy-flow)
+
 target_include_directories(nsproxy PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/lwip/include"
     "${CMAKE_CURRENT_LIST_DIR}/src"
@@ -44,7 +48,7 @@ target_include_directories(nsproxy PRIVATE
 target_compile_definitions(nsproxy PRIVATE
     _GNU_SOURCE
     _FORTIFY_SOURCE=3
-    NSPROXY_VERSION=${PROJECT_VERSION}
+    NSPROXY_VERSION=${PROJECT_VERSION}-flow.1
 )
 
 target_compile_options(nsproxy PRIVATE
@@ -68,10 +72,13 @@ install(TARGETS nsproxy
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-install(FILES nsproxy.1
+install(FILES nsproxy-flow.1
     DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
 )
 
-install(FILES COPYING README
+install(FILES COPYING lwip-NOTICES README CHANGELOG.md
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
+
+install(FILES lwip/COPYING DESTINATION ${CMAKE_INSTALL_DOCDIR}/lwip)
+install(FILES tests/README DESTINATION ${CMAKE_INSTALL_DOCDIR}/tests)

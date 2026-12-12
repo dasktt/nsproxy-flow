@@ -1,3 +1,4 @@
+# Modified by the nsproxy-flow project on 2026-12-13 to test the fork binary.
 import os
 import select
 import socket
@@ -8,7 +9,7 @@ from contextlib import contextmanager
 import pytest
 
 # Configuration
-NSPROXY_PATH = "./build/nsproxy"
+NSPROXY_PATH = "./build/nsproxy-flow"
 
 # v2ray Configuration
 PROXY_V2RAY_PATH = "v2ray"

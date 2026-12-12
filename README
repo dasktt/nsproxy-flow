@@ -1,4 +1,4 @@
-nsproxy
+nsproxy-flow
 ====================
 
 nsproxy (namespace proxy) is a Linux-specific tool that forces apps to use a
@@ -17,6 +17,21 @@ It has the following features:
  - No system-wide side effects.
 
 
+UDP FORWARDING
+----------
+
+This fork of https://github.com/nlzy/nsproxy (v1.1.1) opens a separate
+SOCKS5 association for each source and destination IP/port pair. This
+keeps replies on the correct socket when a relay tracks only one client
+endpoint per association.
+
+Each active SOCKS5 UDP flow uses one TCP control connection and queues up
+to 256 datagrams in order. If the connection closes, only that flow
+reconnects. The proxy must support UDP ASSOCIATE. HTTP mode is TCP-only.
+
+See CHANGELOG.md for the changes and tests/README for UDP diagnostics.
+
+
 BUILD
 ----------
 
@@ -24,19 +39,31 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 sudo cmake --install build  # Optional
 
+The fork builds as ./build/nsproxy-flow and installs alongside nsproxy.
+Building requires a C11 compiler and CMake 3.13 (3.15 for cmake --install).
+Running requires user and network namespaces and access to /dev/net/tun.
+
+Alternatively, with Nix flakes on x86_64-linux or aarch64-linux:
+
+  nix build
+  ./result/bin/nsproxy-flow --version
+
+The flake exports packages.<system>.default and a development shell
+(nix develop). Without flakes, use pkgs.callPackage ./package.nix { }.
+
 
 USAGE
 ----------
 
 Usage:
-  nsproxy [OPTIONS...] <COMMAND> [ARGS...]
+  nsproxy-flow [OPTIONS...] <COMMAND> [ARGS...]
 
 Examples:
   # Run curl with SOCKS proxy
-  nsproxy -s 192.168.1.100 -p 1080 curl http://example.com
+  nsproxy-flow -s 127.0.0.1 -p 1080 curl http://example.com
 
   # Run curl with HTTP proxy
-  nsproxy -H -s 192.168.1.100 -p 8080 curl http://example.com
+  nsproxy-flow -H -s 127.0.0.1 -p 8080 curl http://example.com
 
 Common Options:
   -H               Use an HTTP proxy instead of SOCKS5
@@ -92,3 +119,8 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License along
 with this program; if not, write to the Free Software Foundation, Inc.,
 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+For the bundled lwIP code, see lwip/COPYING and lwip-NOTICES.
+
+Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13 to
+document the fork, its build options and command name.

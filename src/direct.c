@@ -1,5 +1,6 @@
 /*
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
+ * Modified by the nsproxy-flow project on 2026-12-13 for UDP receive counters.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -175,9 +176,12 @@ struct proxy *direct_tcp_create(struct loopctx *loop, userev_fn_t *userev,
 /* public function,
    create a udp connection that will connect directly via local network */
 struct proxy *direct_udp_create(struct loopctx *loop, userev_fn_t *userev,
-                                void *userp, const char *ip, uint16_t port)
+                                void *userp, const char *ip, uint16_t port,
+                                struct udp_rx_stats *stats)
 {
     struct proxy_direct *self =
         direct_create_impl(loop, userev, userp, SOCK_DGRAM, ip, port);
+    if (self)
+        self->info.udp = stats;
     return self ? &self->ops : NULL;
 }
