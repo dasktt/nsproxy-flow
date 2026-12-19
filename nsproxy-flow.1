@@ -1,4 +1,4 @@
-.\" Modified by the nsproxy-flow project on 2026-12-13 for the fork's CLI and UDP behavior.
+.\" Modified by the nsproxy-flow project on 2026-12-13 and 2026-12-19 for CLI, UDP and DNS behavior.
 .TH NSPROXY-FLOW 1 "December 2026" "nsproxy-flow" "User Commands"
 .SH NAME
 nsproxy\-flow \- network namespace proxy
@@ -17,10 +17,13 @@ from the \fBTUN\fR device with a user-mode TCP/IP stack (\fBlwIP\fR), and
 forwards the traffic to the proxy server. When \fICOMMAND\fR and all its child
 processes have exited, \fBnsproxy\-flow\fR exits with the exit status of \fICOMMAND\fR.
 .PP
-By default, DNS queries are redirected through the proxy server to the
-nameserver set by \fB\-d\fR. To make this work, \fI/etc/resolv.conf\fR and
-\fI/etc/nsswitch.conf\fR are replaced inside the namespace. The original files
-are never changed. Use "\fB\-d off\fR" to disable this.
+By default, UDP DNS queries to the namespace gateway are redirected through
+the proxy server to the nameserver set by \fB\-d\fR. To make this work,
+\fI/etc/resolv.conf\fR and \fI/etc/nsswitch.conf\fR are replaced inside the
+namespace. The original files are never changed. If present, the host's
+nscd directory is hidden to prevent lookups from bypassing redirection.
+This also disables nscd for non-DNS lookups in the namespace.
+Use "\fB\-d off\fR" to disable redirection.
 .PP
 Root privileges are not required. An unprivileged user namespace is used by default.
 .PP
@@ -51,7 +54,10 @@ Proxy server address. Default is "127.0.0.1".
 Proxy server port. Default is "1080" for SOCKS5 and "8080" for HTTP.
 .TP
 .BI \-d " dns"
-DNS redirection. Supported values:
+DNS redirection. The protocol selects the transport to the upstream
+nameserver, not the transport from the application. Native TCP connections
+to the gateway on port 53 go to the host's loopback port 53.
+Supported values:
 .RS
 .IP \fBoff\fR
 Do nothing with DNS; treat as normal UDP packets.
@@ -96,6 +102,9 @@ Exit status \fB1\fR if \fBnsproxy\-flow\fR itself fails.
 .SH FILES
 \fBnsproxy\-flow\fR has no configuration file.
 .SH LIMITATIONS
+.IP \(bu 2
+Setting up redirected resolver files requires a private tmpfs mount.
+If that mount is denied, the command is not started.
 .IP \(bu 2
 All UIDs and GIDs except the current user's are mapped to the overflow UID/GID.
 This means programs like \fBsudo\fR or \fBsu\fR will not work. Running

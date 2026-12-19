@@ -31,7 +31,7 @@ REQUIREMENTS
  - Python3 with pytest
 
 Install these dependencies on PATH for the full suite. For the standalone
-UDP flow tests, see below.
+DNS and UDP tests, see below.
 
 
 USAGE
@@ -80,7 +80,7 @@ compile commands for Valgrind testing:
     cmake --build build
 
 
-UDP FLOW TESTS (nsproxy-flow)
+DNS AND UDP TESTS (nsproxy-flow)
 ----------
 
 From the project root, build ./build/nsproxy-flow as described in README.
@@ -89,18 +89,23 @@ user and network namespaces and access to /dev/net/tun. They start their
 own SOCKS5 relay and echo server on ephemeral loopback ports. No external
 proxy, STUN server or non-loopback host address is required.
 
-  python3 -m pytest -q tests/test_000smoke.py tests/test_udp_flows.py \
-    tests/test_stream_watch.py
+  python3 -m pytest -q tests/test_000smoke.py tests/test_dns_mounts.py \
+    tests/test_udp_flows.py tests/test_stream_watch.py
+
+The DNS tests send a UDP query via libc to the gateway and check both
+TCP and UDP forwarding to a local upstream DNS server. If bwrap
+is on PATH, they repeat the lookup inside a nested mount namespace with
+fresh bind mounts of resolv.conf and nsswitch.conf.
 
 The relay maps a test destination (192.0.2.1) to the local echo server.
 The client checks sequence numbers, flow IDs and payloads. The isolation
 test matches STUN transaction IDs across three sockets, since packet counts
 alone cannot detect replies delivered to the wrong socket.
 
-Optional send and TUN write fault injection requires Linux strace:
+Optional DNS mount, send and TUN write fault injection requires Linux strace:
 
-  NSPROXY_FAULT_TEST=1 python3 -m pytest -q tests/test_udp_flows.py \
-    -k partial_flush
+  NSPROXY_FAULT_TEST=1 python3 -m pytest -q tests/test_dns_mounts.py \
+    tests/test_udp_flows.py -k 'tmpfs_denied or partial_flush'
 
 To test an existing SOCKS5 relay and STUN server, set both endpoints to
 HOST:PORT (IPv4 or hostname). The relay must support UDP without
@@ -153,5 +158,5 @@ Gaps include idle time and are limited by the polling interval. Optional
 --pipewire reports system-wide error deltas from pw-top, not per-flow loss.
 
 
-Modified by the nsproxy-flow project on 2026-12-12 and 2026-12-13 to
-document additional UDP tests and diagnostics.
+Modified by the nsproxy-flow project on 2026-12-12, 2026-12-13 and
+2026-12-19 to document additional DNS and UDP tests and diagnostics.

@@ -4,6 +4,13 @@ Based on [nsproxy v1.1.1](https://github.com/nlzy/nsproxy/tree/v1.1.1) (`702f33c
 
 ## 1.1.1-flow.1 — unreleased
 
+### DNS redirection
+
+- Keep resolver files available for bind mounts in nested containers
+  using private tmpfs mounts instead of temporary files on the host.
+- Hide the host's nscd directory when present so libc lookups use
+  the configured resolver. `-d off` leaves the host files and socket visible.
+
 ### UDP forwarding
 
 - Give each SOCKS5 UDP flow its own control connection. This prevents

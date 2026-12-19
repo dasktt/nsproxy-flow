@@ -22,6 +22,7 @@
           inputsFrom = [ self.packages.${system}.default ];
           packages = [
             (pkgs.python3.withPackages (ps: [ ps.pytest ]))
+            pkgs.bubblewrap
             pkgs.strace
           ];
         };

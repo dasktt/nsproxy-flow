@@ -2,6 +2,7 @@
  * Copyright (C) 2023 NaLan ZeYu <nalanzeyu@gmail.com>
  * Modified by the nsproxy-flow project on 2026-12-13:
  * use the fork's command name in help, version and diagnostics.
+ * Modified on 2026-12-19 to support nested resolver bind mounts.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -299,39 +300,64 @@ static void setup_ipv6(void)
     close(sk);
 }
 
-static int overwrite_conf(const char *target, const char *content, uint8_t ro)
+/* An unlinked file remains readable through a bind mount, but a second
+   bind mount can fail with ENOENT. Detach a private tmpfs instead: the
+   name survives exactly as long as the filesystem is referenced. */
+static void bind_dns_file(const char *target, const char *content)
 {
+    const unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    const char *source = "/tmp/nsproxy-dns";
+    char dest[64];
     int fd;
-    char tmpname[] = "/tmp/nsproxy-overwrite-XXXXXX";
 
-    if ((fd = mkstemp(tmpname)) == -1)
-        goto failed_on_create;
+    /* Pin the target first: it may be a symlink into /tmp itself. */
+    int targetfd = open(target, O_PATH | O_CLOEXEC);
+    if (targetfd < 0) {
+        loglv0("Warning: open %s: %s. DNS redirect may not work.", target,
+               strerror(errno));
+        return;
+    }
+    snprintf(dest, sizeof(dest), "/proc/self/fd/%d", targetfd);
 
-    if (chmod(tmpname, 0644) == -1)
-        goto failed_after_create;
-
-    if (write_all(fd, content, strlen(content)) < 0)
-        goto failed_after_create;
-
-    if (mount(tmpname, target, NULL, MS_BIND, NULL) == -1)
-        goto failed_after_create;
-
-    if (ro) {
-        /* try to remount, failure is allow */
-        mount(tmpname, target, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL);
+    /* Never fall back to creating a file in the host's /tmp. */
+    if (mount("tmpfs", "/tmp", "tmpfs", flags, "mode=0700") < 0) {
+        perror("nsproxy-flow: mount private tmpfs for DNS");
+        exit(EXIT_FAILURE);
     }
 
+    fd = open(source, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0)
+        goto failed;
+    if (fchmod(fd, 0644) < 0 || write_all(fd, content, strlen(content)) < 0)
+        goto failed;
+    if (close(fd) < 0) {
+        fd = -1;
+        goto failed;
+    }
+    fd = -1;
+
+    /* Bind from a read-only mount rather than resolving target a second time. */
+    if (mount(NULL, "/tmp", NULL, MS_REMOUNT | MS_RDONLY | flags, NULL) < 0
+        && mount(NULL, "/tmp", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | flags, NULL) < 0) {
+        perror("nsproxy-flow: make DNS files read-only");
+        exit(EXIT_FAILURE);
+    }
+    if (mount(source, dest, NULL, MS_BIND, NULL) < 0)
+        goto failed;
     loginfo("child: re-bound %s", target);
+    goto cleanup;
 
-    close(fd);
-    unlink(tmpname);
-    return 0;
-
-failed_after_create:
-    close(fd);
-    unlink(tmpname);
-failed_on_create:
-    return -1;
+failed:
+    loglv0("Warning: re-bind %s: %s. DNS redirect may not work.", target,
+           strerror(errno));
+cleanup:
+    close(targetfd);
+    if (fd >= 0)
+        close(fd);
+    if (umount2("/tmp", MNT_DETACH) < 0) {
+        perror("nsproxy-flow: restore /tmp");
+        exit(EXIT_FAILURE);
+    }
 }
 
 /* create mount namespace, and make it isolate really */
@@ -359,15 +385,18 @@ static int unshare_mount(void)
             loginfo("child: mounted /etc/ssh/ssh_config.d");
     }
 
-    /* ensure DNS redirection work */
     if (conf->dnstype != DNS_REDIR_OFF) {
-        if (overwrite_conf("/etc/resolv.conf",
-                           "nameserver " NSPROXY_GATEWAY_IP "\n", 1) < 0)
-            loglv0("Warning: re-bind /etc/resolv.conf failed. DNS redirect may "
-                   "not work.");
-        if (overwrite_conf("/etc/nsswitch.conf", "hosts: files dns\n", 1) < 0)
-            loglv0("Warning: re-bind /etc/nsswitch.conf failed. DNS redirect may "
-                   "not work.");
+        struct stat st;
+        bind_dns_file("/etc/resolv.conf", "nameserver " NSPROXY_GATEWAY_IP "\n");
+        bind_dns_file("/etc/nsswitch.conf", "hosts: files dns\n");
+
+        /* glibc consults nscd before the namespace's resolver. Hide the
+           directory even if the host daemon hasn't created its socket yet. */
+        if (stat("/var/run/nscd", &st) == 0 && S_ISDIR(st.st_mode)
+            && mount("tmpfs", "/var/run/nscd", "tmpfs",
+                     MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755") < 0)
+            loglv0("Warning: cannot isolate nscd: %s. DNS may bypass the proxy.",
+                   strerror(errno));
     }
 
     return 0;
